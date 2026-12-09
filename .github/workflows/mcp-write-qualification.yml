@@ -1,0 +1,118 @@
+name: Zpydy MCP approved GitHub write qualification
+on:
+  push:
+    paths: ['.github/workflows/mcp-write-qualification.yml']
+permissions:
+  contents: read
+  issues: write
+jobs:
+  approved-write:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: mcp_test
+          POSTGRES_PASSWORD: isolated_test_only
+          POSTGRES_DB: mcp_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U mcp_test -d mcp_test"
+          --health-interval 5s --health-timeout 5s --health-retries 8
+    env:
+      TEST_DSN: postgresql://mcp_test:isolated_test_only@localhost:5432/mcp_test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: AaryanK/DragonZpyder
+          ref: 75fefba31bd04eeffb38ec2ee3a92909ddeeaeb1
+          path: dz
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install isolated modern MCP and approval dependencies
+        run: python -m pip install 'mcp==2.3.0' 'authlib>=1.6,<2' 'cryptography>=44,<50' 'httpx>=0.27,<1' 'asyncpg>=0.30,<1' 'jsonschema>=4.22,<5'
+      - name: Prepare, approve once, invoke and independently verify
+        working-directory: dz/api
+        env:
+          PROBE_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import asyncio, json, os
+          from pathlib import Path
+          from types import SimpleNamespace
+          from uuid import uuid4, UUID
+          from unittest.mock import patch
+          import asyncpg, httpx
+          from cryptography.fernet import Fernet
+          from agent_platform import mcp_actions as actions, mcp_connections as connections, mcp_host as host
+          from agent_platform.mcp_broker import McpGrant, discover_granted_mcp_tools, input_schema
+          async def main():
+              assert os.environ["GITHUB_REPOSITORY"]=="AaryanK/zpydy-mcp-test"
+              assert host.sdk_version()=="2.3.0"
+              token=os.environ["PROBE_TOKEN"]
+              marker="Zpydy MCP qualification "+os.environ["GITHUB_RUN_ID"]
+              body="Synthetic approved MCP write test; no personal or production data."
+              api="https://api.github.com/repos/AaryanK/zpydy-mcp-test/issues"
+              async with httpx.AsyncClient(headers={"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json"},timeout=15,follow_redirects=False) as http:
+                  async def matching():
+                      r=await http.get(api,params={"state":"all","per_page":100})
+                      r.raise_for_status()
+                      return [x for x in r.json() if x.get("title")==marker]
+                  if await matching():
+                      raise RuntimeError("Run already created an issue; refusing replay")
+                  pool=await asyncpg.create_pool(os.environ["TEST_DSN"],min_size=1,max_size=3)
+                  try:
+                      async with pool.acquire() as db:
+                          await db.execute(Path("agent_platform/migrations/20261205_mcp_action_approvals.sql").read_text())
+                      owner=str(uuid4())
+                      alias="c"+"a"*30
+                      grant=McpGrant(alias,"https://api.githubcopilot.com/mcp/",frozenset({"api.githubcopilot.com"}),{"Authorization":"Bearer "+token,"X-MCP-Toolsets":"issues"},frozenset({"issue_write"}),"sdk_auto")
+                      provider=connections.ReviewedProvider.parse({"provider_id":"github","mcp_url":grant.url,"issuer":"https://github.com","readonly_tools":["issue_read"],"scheduled_tools":[],"requested_scopes":["repo"],"registration":"pre_registered","client_id":"isolated-ci-fixture","sdk_mode":"sdk_auto","approval_tools":{"issue_write":["repo"]}})
+                      # Only identity/credential provisioning is synthetic here.
+                      # Real DB, exact action logic, SDK and provider invocation remain unchanged.
+                      async def list_connections(who):
+                          assert who==owner
+                          return [{"connection_id":alias,"status":"active","provider_id":"github","label":"Repository-scoped CI test"}]
+                      async def grant_reviewed_action(**kw):
+                          assert kw=={"owner":owner,"alias":alias,"capability":"issue_write","authorized":True}
+                          return grant
+                      manager=SimpleNamespace(pool=pool,cipher=connections.CredentialCipher(Fernet.generate_key().decode()),list_connections=list_connections,grant_reviewed_action=grant_reviewed_action)
+                      async def authorize():
+                          assert os.environ["GITHUB_REPOSITORY"]=="AaryanK/zpydy-mcp-test"
+                      # Explicit isolated test overrides, not production gates or firewall attestations.
+                      with patch.object(host,"sdk_auto_ready",return_value=True), patch.object(actions,"require_action_gate"), patch.object(actions,"reviewed_providers",return_value={"github":provider}):
+                          tools=await discover_granted_mcp_tools([grant],max_tools=1)
+                          print("DISCOVERED issue_write schema",json.dumps(input_schema(tools[0]),sort_keys=True))
+                          arguments={"method":"create","owner":"AaryanK","repo":"zpydy-mcp-test","title":marker,"body":body}
+                          draft=await actions.prepare(manager,owner=owner,alias=alias,capability="issue_write",arguments=arguments)
+                          assert draft["state"]=="pending" and not await matching()
+                          print("PASS inert draft",draft["action_id"])
+                          async def approve(digest):
+                              return await actions.approve(manager,owner=owner,aid=UUID(draft["action_id"]),approval_digest=digest,authorize=authorize)
+                          try:
+                              await approve("0"*64)
+                          except connections.ConnectionDenied:
+                              print("PASS invalid digest denied")
+                          else:
+                              raise AssertionError("Bad digest accepted")
+                          assert not await matching()
+                          result=await approve(draft["approval_digest"])
+                          print("ACTION STATE",result["state"],json.dumps(result.get("receipt")))
+                          assert result["state"]=="completed", "Action not completed; do not retry automatically"
+                          try:
+                              await approve(draft["approval_digest"])
+                          except connections.ConnectionDenied:
+                              print("PASS replay denied")
+                          else:
+                              raise AssertionError("Replay accepted")
+                          found=await matching()
+                          assert len(found)==1 and found[0]["body"]==body
+                          print("PASS INDEPENDENT REST READBACK",found[0]["html_url"])
+                  finally:
+                      await pool.close()
+          asyncio.run(asyncio.wait_for(main(),timeout=180))
+          PY
