@@ -1,0 +1,64 @@
+name: Live GitHub MCP read qualification
+on:
+  push:
+    branches: [qualification/mcp-live-read]
+    paths: ['.github/workflows/mcp-live-read.yml']
+permissions:
+  contents: read
+  issues: read
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: AaryanK/DragonZpyder
+          ref: 29b90a5fd39de507db8d78d013d4e11269f2f44f
+          path: dz
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'mcp==2.3.0' 'httpx>=0.27,<1' 'jsonschema>=4.22,<5'
+      - name: Compare direct provider read with exact production SDK path
+        working-directory: dz/api
+        env:
+          PROBE_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import asyncio, os, time
+          from unittest.mock import patch
+          from agent_platform import mcp_host as host, mcp_broker as broker
+          import httpx
+          async def main():
+              token=os.environ["PROBE_TOKEN"]
+              args={"owner":"AaryanK","repo":"zpydy-mcp-test"}
+              async with httpx.AsyncClient(headers={"Authorization":"Bearer "+token},timeout=15) as http:
+                  response=await http.get("https://api.github.com/repos/AaryanK/zpydy-mcp-test/branches")
+                  response.raise_for_status()
+                  print("REST branch count",len(response.json()),flush=True)
+              failures=[]
+              for name in ("list_issues","list_branches"):
+                  g=broker.McpGrant("qualification","https://api.githubcopilot.com/mcp",frozenset({"api.githubcopilot.com"}),
+                      {"Authorization":"Bearer "+token},frozenset({name}),"sdk_auto")
+                  with patch.object(host,"sdk_auto_ready",return_value=True):
+                      try:
+                          start=time.monotonic()
+                          tools=await broker.discover_granted_mcp_tools([g],max_tools=1)
+                          schema=broker.input_schema(tools[0])
+                          print(name,"discovery seconds",round(time.monotonic()-start,2),"required keys",schema.get("required",[]),flush=True)
+                          start=time.monotonic()
+                          outcome=await host.modern_invoke(g,name=name,arguments=args,expected_schema_sha256=broker.schema_digest(schema))
+                          assert outcome.receipt.capability_id==name
+                          print(name,"PASS seconds",round(time.monotonic()-start,2),flush=True)
+                      except Exception as exc:
+                          # Host messages are fixed local strings; never print provider text,
+                          # validation payload, exception repr or credentials.
+                          reason=str(exc) if type(exc) is host.McpHostUnavailable else type(exc).__name__
+                          print(name,"FAIL",reason,flush=True)
+                          failures.append(name)
+              if failures:
+                  raise SystemExit(1)
+          asyncio.run(asyncio.wait_for(main(),timeout=100))
+          PY
