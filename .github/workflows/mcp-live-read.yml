@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: AaryanK/DragonZpyder
-          ref: 29b90a5fd39de507db8d78d013d4e11269f2f44f
+          ref: 4508bb3d3b78aa5165ee550f46837ae85d683b77
           path: dz
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -38,6 +38,13 @@ jobs:
                   response=await http.get("https://api.github.com/repos/AaryanK/zpydy-mcp-test/branches")
                   response.raise_for_status()
                   print("REST branch count",len(response.json()),flush=True)
+              original_normalize=host.normalize_result
+              def inspect_shape(result):
+                  raw=host._wire(result)
+                  structured=raw.get("structuredContent",raw.get("structured_content"))
+                  print("structured result type",type(structured).__name__,flush=True)
+                  return original_normalize(result)
+              host.normalize_result=inspect_shape
               failures=[]
               for name in ("list_issues","list_branches"):
                   g=broker.McpGrant("qualification","https://api.githubcopilot.com/mcp",frozenset({"api.githubcopilot.com"}),
