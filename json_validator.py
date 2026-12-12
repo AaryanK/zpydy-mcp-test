@@ -11,7 +11,7 @@ from typing import Any, NoReturn, Sequence, TextIO
 
 
 class JSONValidationError(ValueError):
-    """Raised when input is not valid JSON (including non-standard constants)."""
+    """Raised when input is not valid JSON (including ambiguous duplicate keys)."""
 
     def __init__(self, message: str, *, line: int | None = None, column: int | None = None):
         super().__init__(message)
@@ -24,19 +24,36 @@ def _reject_nonstandard_constant(token: str) -> NoReturn:
     raise JSONValidationError(f"Non-standard JSON constant: {token}")
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Build an object while rejecting names repeated within that object."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise JSONValidationError(f"Duplicate object key: {key!r}")
+        result[key] = value
+    return result
+
+
 def validate_json(text: str) -> Any:
     """Parse and return a JSON value, raising JSONValidationError on invalid input.
 
-    All JSON values are accepted, including scalars and null. Non-string arguments
-    raise TypeError, while syntax errors include the parser's line and column.
+    All JSON values are accepted, including scalars and null. Duplicate object keys
+    are rejected to avoid ambiguous interpretations. Non-string arguments raise
+    TypeError, while syntax errors include the parser's line and column.
     """
     if not isinstance(text, str):
         raise TypeError("text must be a string")
 
     try:
-        return json.loads(text, parse_constant=_reject_nonstandard_constant)
+        return json.loads(
+            text,
+            parse_constant=_reject_nonstandard_constant,
+            object_pairs_hook=_reject_duplicate_keys,
+        )
     except json.JSONDecodeError as exc:
         raise JSONValidationError(exc.msg, line=exc.lineno, column=exc.colno) from exc
+    except RecursionError as exc:
+        raise JSONValidationError("JSON nesting exceeds parser limits") from exc
 
 
 def _read_input(source: str, stdin: TextIO) -> tuple[str, str]:

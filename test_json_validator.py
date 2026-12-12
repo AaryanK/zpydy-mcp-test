@@ -20,6 +20,7 @@ class ValidateJSONTests(unittest.TestCase):
             ("null", None),
             ("{}", {}),
             ("[]", []),
+            ('{"x": 1, "nested": {"x": 2}}', {"x": 1, "nested": {"x": 2}}),
         ]
         for text, expected in cases:
             with self.subTest(text=text):
@@ -39,6 +40,24 @@ class ValidateJSONTests(unittest.TestCase):
         for token in ("NaN", "Infinity", "-Infinity"):
             with self.subTest(token=token), self.assertRaises(JSONValidationError):
                 validate_json(token)
+
+    def test_rejects_duplicate_keys_at_any_object_depth(self):
+        for text in ('{"x": 1, "x": 2}', '{"outer": {"x": 1, "x": 2}}'):
+            with self.subTest(text=text), self.assertRaisesRegex(JSONValidationError, "Duplicate object key"):
+                validate_json(text)
+
+    def test_same_key_in_different_objects_is_allowed(self):
+        self.assertEqual(validate_json('{"left": {"id": 1}, "right": {"id": 2}}'),
+                         {"left": {"id": 1}, "right": {"id": 2}})
+
+    def test_accepts_whitespace_and_escaped_key_equivalence_is_duplicate(self):
+        self.assertEqual(validate_json(' \n { "x" : 1 } \t'), {"x": 1})
+        with self.assertRaisesRegex(JSONValidationError, "Duplicate object key"):
+            validate_json('{"a": 1, "\\u0061": 2}')
+
+    def test_excessive_nesting_is_a_validation_error(self):
+        with self.assertRaisesRegex(JSONValidationError, "nesting exceeds"):
+            validate_json("[" * 1100 + "0" + "]" * 1100)
 
     def test_non_string_input_is_a_programmer_error(self):
         with self.assertRaises(TypeError):
@@ -85,6 +104,12 @@ class CommandLineTests(unittest.TestCase):
             code, out, err = self.run_cli([str(path)])
         self.assertEqual(code, 2)
         self.assertIn("unable to read input", err)
+
+    def test_duplicate_key_stdin_returns_invalid_exit_code(self):
+        code, out, err = self.run_cli([], '{"ok": true, "ok": false}')
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("Duplicate object key", err)
 
 
 if __name__ == "__main__":
