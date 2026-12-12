@@ -42,7 +42,7 @@ class ValidateJSONTests(unittest.TestCase):
                 validate_json(token)
 
     def test_rejects_duplicate_keys_at_any_object_depth(self):
-        for text in ('{"x": 1, "x": 2}', '{"outer": {"x": 1, "x": 2}'):
+        for text in ('{"x": 1, "x": 2}', '{"outer": {"x": 1, "x": 2}}'):
             with self.subTest(text=text), self.assertRaisesRegex(JSONValidationError, "Duplicate object key"):
                 validate_json(text)
 
